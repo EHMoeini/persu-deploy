@@ -22,6 +22,8 @@ app_name: "my_web_app"
 app_dir: "/opt/app"
 docker_swarm_task_history_limit: 1
 app_prune_images_until: "24h"
+autoupdate_enabled: true
+autoupdate_interval: "5m"
 
 # Persistent named volumes (e.g. databases, uploads)
 app_named_volumes:
@@ -58,7 +60,17 @@ app_services:
   - name: "backend"
     image: "ghcr.io/username/backend:latest"
     replicas: 2
-    auto_update: false # Keep false when releases include decoupled DB migrations
+    # Auto-updating backend with start-first replicas requires backward-compatible (expand-and-contract) migrations
+    auto_update: true
+    pre_update_command:
+      - "sh"
+      - "-c"
+      - >-
+        until python -c "import os, socket; s = socket.create_connection((os.environ.get('DB_HOST') or 'db', int(os.environ.get('DB_PORT') or 5432)), timeout=2); s.close()" 2>/dev/null; do
+          echo "Waiting for database to accept connections...";
+          sleep 1;
+        done;
+        python manage.py migrate --noinput
     update_order: "start-first"
     ports:
       - "8000:8000"

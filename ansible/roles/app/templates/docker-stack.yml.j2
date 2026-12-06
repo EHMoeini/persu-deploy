@@ -87,7 +87,7 @@ services:
         window: 120s
       labels:
         com.deploykit.managed: "true"
-        shepherd.enable: {{ ((service.auto_update | default(false)) | bool | string | lower) | to_json }}
+        com.deploykit.auto_update: {{ ((service.auto_update | default(false)) | bool | string | lower) | to_json }}
 {% if service.labels is defined and service.labels %}
 {% for lkey, lval in service.labels.items() %}
         {{ lkey }}: {{ (lval | string) | to_json }}

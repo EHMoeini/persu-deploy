@@ -38,20 +38,22 @@ Agents reading this skill must understand the specific deployment environment:
   * Database (`db`, PostgreSQL on port `5432`) and Cache (`redis` on port `6379`) must **never** publish ports to the host. They communicate solely over the private Swarm `overlay` network (`attachable: true`).
 * **Resource Limits & Reservations**:
   * Explicit CPU and Memory limits/reservations must be configured on all services (`db`, `redis`, `backend`, `frontend`) to safeguard the host against Out-Of-Memory (OOM) crashes.
-* **Decoupled Database Migrations (Pre-Deployment)**:
+* **Decoupled Database Migrations / Pre-Update Hooks (Pre-Deployment)**:
   * Django migrations are **never** executed inside backend replica startup commands to prevent race conditions during multi-replica rolling updates.
-  * DeployKit executes migrations via a dedicated, temporary one-off Docker container attached to the Swarm overlay network prior to rolling out the stack update.
-  * If migrations fail, the deployment is immediately aborted, keeping running backend services untouched.
-* **Deployment Concurrency Lock**:
-  * A deployment lock (`/var/run/deploykit-<app_name>.lock`) is acquired at the start and released upon completion (or failure) to prevent concurrent deployments and migration collisions.
+  * Any service in `app_services` defining `pre_update_command` executes that hook via a dedicated, temporary one-off Docker container attached to the Swarm overlay network prior to rolling out the service update.
+  * If `pre_update_command` fails, the deployment or auto-update for that service is immediately aborted, keeping running services untouched.
+* **Unified Concurrency Lock**:
+  * An atomic directory lock (`/run/deploykit-<app_name>.lock`, configurable via `autoupdate_lock_dir`, containing a `meta` file with `owner`, `pid`, and `started`) is shared by both Ansible and the host auto-updater to prevent concurrent deployments and migration collisions.
 * **Startup Ordering**:
   * Docker Swarm ignores Compose healthcheck-based `depends_on`. The backend container startup script verifies PostgreSQL TCP connectivity (via socket check) before starting Gunicorn.
 * **Rolling Updates & Dead Container Cleanup**:
   * Stack deployments run with `resolve_image: always`, `prune: true`, and `with_registry_auth`, using `order: start-first` for stateless services (`frontend`, `backend`) and `order: stop-first` for stateful services (`db`, `redis`).
   * Swarm task history is capped via `docker_swarm_task_history_limit: 1`, and post-deploy tasks prune stopped task containers and stale images older than `24h`.
 * **Auto-Update Strategy**:
-  * Do NOT use Watchtower on Docker Swarm.
-  * Use Swarm-native **Shepherd** (`shepherd.enable` label set via `auto_update` per service) for stateless services (`frontend`) and a migration-safe cron/CI workflow for `backend`.
+  * Do NOT deploy container-based auto-updaters (such as Watchtower) and do NOT mount `/var/run/docker.sock` into any container.
+  * Use the unified, host-side pull-based `systemd` timer (`deploykit-<app_name>-autoupdate.timer`) and zero-dependency Python 3 updater (`/usr/local/bin/deploykit-<app_name>-autoupdate.py`), driven by `app_services` (`auto_update: true` and optional `pre_update_command`).
+  * The updater pulls images, pins exact `@sha256:...` digests, executes `pre_update_command` with `0600` env files before calling `docker service update --resolve-image never`, records failed digests in `autoupdate-state.json` to prevent retry loops, and keeps `db`/`redis` set to `auto_update: false`.
+  * Because `backend` runs with `start-first` replicas, schema changes must use backward-compatible (expand-and-contract) migrations.
 
 ---
 

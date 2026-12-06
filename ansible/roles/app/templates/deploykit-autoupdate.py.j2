@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""DeployKit zero-dependency pull-based Docker Swarm auto-updater."""
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+CONFIG_PATH = {{ (app_dir ~ '/autoupdate-config.json') | to_json }}
+{% raw %}
+
+PREUPDATE_TIMEOUT_SECONDS = 300
+PULL_TIMEOUT_SECONDS = 300
+SERVICE_UPDATE_TIMEOUT_SECONDS = 300
+
+
+def log(message: str) -> None:
+    """Emit a timestamped log line to stdout."""
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"[{ts}] {message}", flush=True)
+
+
+def utc_now_iso() -> str:
+    """Return the current UTC timestamp formatted as ISO-8601."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run_cmd(cmd: list[str], timeout: int = 60) -> subprocess.CompletedProcess[str]:
+    """Execute a subprocess command capturing stdout and stderr."""
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def read_lock_meta(lock_dir: Path) -> dict[str, str]:
+    """Read key=value metadata from the lock directory if present."""
+    meta: dict[str, str] = {}
+    meta_path = lock_dir / "meta"
+    try:
+        for line in meta_path.read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                meta[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return meta
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Check whether a process ID currently exists."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def write_lock_meta(lock_dir: Path) -> None:
+    """Write autoupdate ownership metadata inside the acquired lock directory."""
+    meta_content = (
+        f"owner=autoupdate\n"
+        f"pid={os.getpid()}\n"
+        f"started={utc_now_iso()}\n"
+    )
+    (lock_dir / "meta").write_text(meta_content, encoding="utf-8")
+
+
+def acquire_lock(lock_dir: Path) -> bool:
+    """Atomically acquire the directory lock, cleaning stale autoupdate locks."""
+    lock_dir.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(lock_dir, 0o755)
+    except FileExistsError:
+        meta = read_lock_meta(lock_dir)
+        if not meta:
+            time.sleep(0.2)
+            meta = read_lock_meta(lock_dir)
+
+        owner = meta.get("owner", "unknown")
+        pid_raw = meta.get("pid", "")
+        if owner == "autoupdate" and pid_raw.isdigit() and not is_pid_alive(int(pid_raw)):
+            log(f"Removing stale autoupdate lock held by dead pid={pid_raw}")
+            shutil.rmtree(lock_dir, ignore_errors=True)
+            try:
+                os.mkdir(lock_dir, 0o755)
+            except FileExistsError:
+                retry_meta = read_lock_meta(lock_dir)
+                log(f"Lock held by {retry_meta.get('owner', 'unknown')}, skipping this tick")
+                return False
+        else:
+            log(f"Lock held by {owner}, skipping this tick")
+            return False
+
+    try:
+        write_lock_meta(lock_dir)
+    except Exception:
+        shutil.rmtree(lock_dir, ignore_errors=True)
+        raise
+    return True
+
+
+def release_lock(lock_dir: Path) -> None:
+    """Release the directory lock owned by this process."""
+    meta_path = lock_dir / "meta"
+    try:
+        meta_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+    try:
+        os.rmdir(lock_dir)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        shutil.rmtree(lock_dir, ignore_errors=True)
+
+
+def parse_image_ref(image: str) -> tuple[str, str]:
+    """Return (image_without_digest, base_repo) stripping any tag after the last '/'."""
+    image_no_digest = image.split("@", 1)[0]
+    last_slash = image_no_digest.rfind("/")
+    colon_idx = image_no_digest.find(":", last_slash + 1)
+    if colon_idx != -1:
+        base_repo = image_no_digest[:colon_idx]
+    else:
+        base_repo = image_no_digest
+    return image_no_digest, base_repo
+
+
+def extract_pulled_digest(repo_digests: list[str], base_repo: str) -> str | None:
+    """Extract sha256:<hex> matching base_repo from Docker RepoDigests."""
+    prefix = f"{base_repo}@sha256:"
+    for entry in repo_digests:
+        if entry.startswith(prefix):
+            return "sha256:" + entry.split("@sha256:", 1)[1].strip()
+    if len(repo_digests) == 1 and "@sha256:" in repo_digests[0]:
+        return "sha256:" + repo_digests[0].split("@sha256:", 1)[1].strip()
+    return None
+
+
+def extract_running_digest(running_image_spec: str) -> str | None:
+    """Extract sha256:<hex> from a running Swarm service ContainerSpec.Image."""
+    if "@sha256:" in running_image_spec:
+        return "sha256:" + running_image_spec.split("@sha256:", 1)[1].strip()
+    return None
+
+
+def load_state(state_path: Path) -> dict[str, dict[str, str]]:
+    """Load persisted failed-digest state from disk."""
+    if not state_path.exists():
+        return {}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except (OSError, json.JSONDecodeError) as exc:
+        log(f"Warning: failed to read state file '{state_path}': {exc}; starting fresh")
+    return {}
+
+
+def save_state(state_path: Path, state: dict[str, dict[str, str]]) -> None:
+    """Atomically persist state JSON to disk."""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = state_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp_path, 0o640)
+    os.replace(tmp_path, state_path)
+
+
+def run_pre_update(
+    app_name: str,
+    network: str,
+    service: dict[str, object],
+    pinned_image: str,
+) -> tuple[bool, str]:
+    """Run a service's pre_update_command in a temporary container."""
+    service_name = str(service["name"])
+    pre_cmd = service.get("pre_update_command")
+    if not isinstance(pre_cmd, list) or not pre_cmd:
+        return True, ""
+
+    container_name = f"{app_name}_preupdate_{service_name}_{int(time.time())}"
+    cmd = ["docker", "run", "--name", container_name, "--network", network]
+    env_file = service.get("env_file")
+    if env_file:
+        cmd.extend(["--env-file", str(env_file)])
+    cmd.append(pinned_image)
+    cmd.extend(str(arg) for arg in pre_cmd)
+
+    log(f"Running pre_update_command for '{service_name}' in '{container_name}'")
+    try:
+        proc = run_cmd(cmd, timeout=PREUPDATE_TIMEOUT_SECONDS)
+        if proc.returncode != 0:
+            logs_proc = run_cmd(["docker", "logs", container_name], timeout=30)
+            combined_logs = (logs_proc.stdout + logs_proc.stderr).strip() or (proc.stdout + proc.stderr).strip()
+            log(
+                f"ERROR: pre_update_command for '{service_name}' exited with code {proc.returncode}.\n"
+                f"Container logs:\n{combined_logs}"
+            )
+            return False, "pre_update_failed"
+        log(f"pre_update_command for '{service_name}' succeeded")
+        return True, ""
+    except subprocess.TimeoutExpired:
+        log(f"ERROR: pre_update_command for '{service_name}' timed out after {PREUPDATE_TIMEOUT_SECONDS}s")
+        try:
+            run_cmd(["docker", "stop", "-t", "5", container_name], timeout=20)
+            logs_proc = run_cmd(["docker", "logs", container_name], timeout=30)
+            combined_logs = (logs_proc.stdout + logs_proc.stderr).strip()
+            if combined_logs:
+                log(f"Timed-out container logs:\n{combined_logs}")
+        except Exception as stop_exc:
+            log(f"Warning: failed while stopping timed-out container '{container_name}': {stop_exc}")
+        return False, "pre_update_failed"
+    finally:
+        try:
+            run_cmd(["docker", "rm", "-f", container_name], timeout=30)
+        except Exception as rm_exc:
+            log(f"Warning: failed to remove temporary container '{container_name}': {rm_exc}")
+
+
+def update_swarm_service(
+    service_full_name: str,
+    pinned_image: str,
+    registry_auth_enabled: bool,
+) -> tuple[bool, str]:
+    """Update a Swarm service to pinned_image and verify it did not roll back."""
+    cmd = [
+        "docker",
+        "service",
+        "update",
+        "--image",
+        pinned_image,
+        "--no-resolve-image",
+    ]
+    if registry_auth_enabled:
+        cmd.append("--with-registry-auth")
+    cmd.append(service_full_name)
+
+    log(f"Updating Swarm service '{service_full_name}' to '{pinned_image}'")
+    try:
+        proc = run_cmd(cmd, timeout=SERVICE_UPDATE_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        log(f"ERROR: 'docker service update' timed out for '{service_full_name}'")
+        return False, "rollout_failed_or_rolled_back"
+
+    inspect_proc = run_cmd(
+        [
+            "docker",
+            "service",
+            "inspect",
+            "--format",
+            "{{if .UpdateStatus}}{{.UpdateStatus.State}}{{else}}none{{end}}",
+            service_full_name,
+        ],
+        timeout=30,
+    )
+    update_state = inspect_proc.stdout.strip() if inspect_proc.returncode == 0 else "unknown"
+
+    if proc.returncode != 0 or update_state in {"paused", "rollback_completed", "rollback_started"}:
+        details = (proc.stdout + proc.stderr).strip()
+        log(
+            f"ERROR: Swarm update failed for '{service_full_name}' "
+            f"(rc={proc.returncode}, update_state={update_state}): {details}"
+        )
+        return False, "rollout_failed_or_rolled_back"
+
+    log(f"Swarm service '{service_full_name}' updated successfully (update_state={update_state})")
+    return True, ""
+
+
+def handle_signal(signum: int, _frame: object) -> None:
+    """Convert SIGTERM/SIGINT into SystemExit so finally blocks release the lock."""
+    log(f"Received signal {signum}, aborting cleanly")
+    raise SystemExit(128 + signum)
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    config_path = Path(CONFIG_PATH)
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+
+    app_name = str(config["app_name"])
+    network = str(config["network"])
+    lock_dir = Path(config["lock_dir"])
+    state_path = Path(config["state_file"])
+    registry_auth_enabled = bool(config.get("registry_auth_enabled", False))
+    prune_images_until = str(config.get("prune_images_until", "24h"))
+    services = config.get("services", [])
+
+    lock_acquired = False
+    try:
+        lock_acquired = acquire_lock(lock_dir)
+        if not lock_acquired:
+            return 0
+
+        state = load_state(state_path)
+        any_updated = False
+        had_failure = False
+
+        for service in services:
+            service_name = str(service["name"])
+            image = str(service["image"])
+            service_full_name = f"{app_name}_{service_name}"
+
+            # 1. Verify Swarm service exists
+            svc_inspect = run_cmd(
+                [
+                    "docker",
+                    "service",
+                    "inspect",
+                    "--format",
+                    "{{.Spec.TaskTemplate.ContainerSpec.Image}}",
+                    service_full_name,
+                ],
+                timeout=30,
+            )
+            if svc_inspect.returncode != 0:
+                log(f"Service '{service_full_name}' not found in Swarm; skipping")
+                continue
+            running_image_spec = svc_inspect.stdout.strip()
+
+            # 2. Pull latest image
+            log(f"Checking '{service_name}' ({image})")
+            try:
+                pull_proc = run_cmd(["docker", "pull", image], timeout=PULL_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                log(f"ERROR: 'docker pull {image}' timed out; skipping '{service_name}'")
+                continue
+            if pull_proc.returncode != 0:
+                pull_err = (pull_proc.stdout + pull_proc.stderr).strip()
+                log(f"ERROR: 'docker pull {image}' failed; skipping '{service_name}': {pull_err}")
+                continue
+
+            # 3. Resolve exact pulled digest and compare with running service
+            img_inspect = run_cmd(
+                ["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", image],
+                timeout=30,
+            )
+            if img_inspect.returncode != 0:
+                log(f"ERROR: Failed to inspect pulled image '{image}'; skipping '{service_name}'")
+                continue
+            try:
+                repo_digests = json.loads(img_inspect.stdout.strip() or "[]")
+            except json.JSONDecodeError as exc:
+                log(f"ERROR: Invalid RepoDigests JSON for '{image}': {exc}; skipping '{service_name}'")
+                continue
+
+            image_no_digest, base_repo = parse_image_ref(image)
+            pulled_digest = extract_pulled_digest(repo_digests, base_repo)
+            if not pulled_digest:
+                log(f"WARNING: Could not resolve RepoDigest for '{image}' ({repo_digests}); skipping '{service_name}'")
+                continue
+
+            running_digest = extract_running_digest(running_image_spec)
+            if running_digest and pulled_digest == running_digest:
+                log(f"{service_name} is up to date ({pulled_digest})")
+                continue
+
+            # 4. Prevent infinite retry loops on broken images
+            prev_failure = state.get(service_name)
+            if isinstance(prev_failure, dict) and prev_failure.get("failed_digest") == pulled_digest:
+                log(
+                    f"WARNING: Skipping '{service_name}'; digest {pulled_digest} previously failed "
+                    f"(reason={prev_failure.get('reason', 'unknown')}, at={prev_failure.get('timestamp', 'unknown')})"
+                )
+                continue
+
+            # 5. Pin the exact image reference
+            pinned_image = f"{image_no_digest}@{pulled_digest}"
+
+            # 6. Run pre_update_command if configured
+            pre_ok, pre_reason = run_pre_update(app_name, network, service, pinned_image)
+            if not pre_ok:
+                state[service_name] = {
+                    "failed_digest": pulled_digest,
+                    "reason": pre_reason,
+                    "timestamp": utc_now_iso(),
+                }
+                save_state(state_path, state)
+                had_failure = True
+                continue
+
+            # 7. Update Swarm service
+            upd_ok, upd_reason = update_swarm_service(service_full_name, pinned_image, registry_auth_enabled)
+            if not upd_ok:
+                state[service_name] = {
+                    "failed_digest": pulled_digest,
+                    "reason": upd_reason,
+                    "timestamp": utc_now_iso(),
+                }
+                save_state(state_path, state)
+                had_failure = True
+                continue
+
+            if service_name in state:
+                del state[service_name]
+                save_state(state_path, state)
+            any_updated = True
+
+        # 8. Cleanup dead containers and stale images after successful updates
+        if any_updated:
+            log("Pruning stopped containers and stale Docker images")
+            run_cmd(["docker", "container", "prune", "-f"], timeout=60)
+            run_cmd(
+                ["docker", "image", "prune", "-a", "-f", "--filter", f"until={prune_images_until}"],
+                timeout=120,
+            )
+
+        return 1 if had_failure else 0
+    finally:
+        if lock_acquired:
+            release_lock(lock_dir)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        log(f"FATAL: Unexpected error in auto-updater: {exc}")
+        sys.exit(1)
+{% endraw %}

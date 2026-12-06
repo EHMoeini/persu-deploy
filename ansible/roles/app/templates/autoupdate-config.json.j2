@@ -1,0 +1,23 @@
+{% set ns = namespace(services=[]) %}
+{% for service in app_services %}
+{% if service.auto_update | default(false) | bool %}
+{% set has_pre = (service.pre_update_command is defined and service.pre_update_command is not none and (service.pre_update_command | length > 0)) %}
+{% set _ = ns.services.append({
+  'name': service.name,
+  'image': service.image,
+  'env_file': ((app_dir ~ '/env/' ~ service.name ~ '.env') if has_pre else none),
+  'pre_update_command': (service.pre_update_command if has_pre else none)
+}) %}
+{% endif %}
+{% endfor %}
+{{
+  {
+    'app_name': app_name,
+    'network': app_name ~ '_internal',
+    'lock_dir': autoupdate_lock_dir,
+    'state_file': autoupdate_state_file,
+    'registry_auth_enabled': (registry_auth_enabled | default(false) | bool),
+    'prune_images_until': app_prune_images_until | default('24h'),
+    'services': ns.services
+  } | to_nice_json
+}}

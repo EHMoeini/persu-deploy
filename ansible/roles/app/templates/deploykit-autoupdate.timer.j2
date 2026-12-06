@@ -1,0 +1,11 @@
+[Unit]
+Description=DeployKit Auto-Updater Timer for {{ app_name }}
+
+[Timer]
+OnBootSec=2m
+OnUnitInactiveSec={{ autoupdate_interval | default('5m') }}
+RandomizedDelaySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,52 @@
+---
+- name: "Define unique pre-update container name for {{ preupdate_service.name }}"
+  ansible.builtin.set_fact:
+    preupdate_container_name: "{{ app_name }}_preupdate_{{ preupdate_service.name }}_{{ ansible_date_time.epoch | default('run') }}"
+
+- name: "Run pre_update_command for '{{ preupdate_service.name }}' in a temporary container"
+  community.docker.docker_container:
+    name: "{{ preupdate_container_name }}"
+    image: "{{ preupdate_service.image }}"
+    state: started
+    detach: false
+    auto_remove: false
+    networks:
+      - name: "{{ app_name }}_internal"
+    env: "{{ preupdate_service.env | default({}) }}"
+    command: "{{ preupdate_service.pre_update_command }}"
+  register: preupdate_result
+  failed_when: false
+  no_log: true
+
+- name: "Capture pre-update container logs on failure for '{{ preupdate_service.name }}'"
+  ansible.builtin.command: "docker logs {{ preupdate_container_name }}"
+  register: preupdate_logs
+  when:
+    - preupdate_result.container.State.ExitCode is defined
+    - preupdate_result.container.State.ExitCode != 0
+  failed_when: false
+  changed_when: false
+
+- name: "Display pre-update failure output for '{{ preupdate_service.name }}'"
+  ansible.builtin.debug:
+    var: preupdate_logs.stdout_lines
+  when:
+    - preupdate_result.container.State.ExitCode is defined
+    - preupdate_result.container.State.ExitCode != 0
+
+- name: "Cleanup temporary pre-update container for '{{ preupdate_service.name }}'"
+  community.docker.docker_container:
+    name: "{{ preupdate_container_name }}"
+    state: absent
+  failed_when: false
+
+- name: "Assert pre_update_command succeeded for '{{ preupdate_service.name }}'"
+  ansible.builtin.assert:
+    that:
+      - preupdate_result.container.State.ExitCode is defined
+      - preupdate_result.container.State.ExitCode == 0
+    fail_msg: >-
+      [PRE-UPDATE FAILED] Pre-update container for '{{ preupdate_service.name }}' exited with code
+      {{ preupdate_result.container.State.ExitCode | default('unknown') }}.
+      Aborting deployment! Running Swarm services have NOT been updated.
+    success_msg: "[PRE-UPDATE SUCCESS] Pre-update hook completed successfully for '{{ preupdate_service.name }}'."

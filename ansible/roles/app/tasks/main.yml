@@ -1,27 +1,79 @@
 ---
 # ==============================================================================
-# Step 1: Pre-Flight Validation & Deployment Concurrency Lock
+# Step 1: Pre-Flight Validation & Unified Atomic Directory Lock
 # ==============================================================================
-- name: "Preflight: Check for active deployment lock"
-  ansible.builtin.stat:
-    path: "/var/run/deploykit-{{ app_name }}.lock"
-  register: deploy_lock_stat
-
-- name: "Fail if concurrent deployment is already in progress"
-  ansible.builtin.fail:
-    msg: >-
-      [DEPLOYMENT LOCK ERROR] Lock file '/var/run/deploykit-{{ app_name }}.lock' already exists!
-      Another deployment or migration is currently executing against this environment.
-      If a previous deployment crashed, verify cluster state and remove the lock file manually.
-  when: deploy_lock_stat.stat.exists
+- name: "Initialize deployment lock acquisition state"
+  ansible.builtin.set_fact:
+    deploykit_lock_acquired: false
 
 - name: "Deployment execution block"
   block:
-    - name: "Acquire deployment lock"
-      ansible.builtin.copy:
-        dest: "/var/run/deploykit-{{ app_name }}.lock"
-        content: "Locked by DeployKit for {{ app_name }} at {{ ansible_date_time.iso8601 | default('now') }}\n"
-        mode: "0644"
+    - name: "Acquire atomic directory lock (waiting for active autoupdate tick if needed)"
+      ansible.builtin.shell: |
+        set -u
+        LOCK_DIR="{{ autoupdate_lock_dir }}"
+        META_FILE="${LOCK_DIR}/meta"
+        mkdir -p "$(dirname "${LOCK_DIR}")"
+
+        if mkdir "${LOCK_DIR}" 2>/dev/null; then
+          printf "owner=ansible\npid=%s\nstarted=%s\n" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "${META_FILE}"
+          exit 0
+        fi
+
+        if [ ! -f "${META_FILE}" ]; then
+          sleep 0.2
+        fi
+
+        META_CONTENT=""
+        OWNER="unknown"
+        LOCK_PID=""
+        if [ -f "${META_FILE}" ]; then
+          META_CONTENT="$(cat "${META_FILE}" 2>/dev/null || true)"
+          OWNER="$(printf '%s\n' "${META_CONTENT}" | awk -F= '$1=="owner"{print $2; exit}')"
+          LOCK_PID="$(printf '%s\n' "${META_CONTENT}" | awk -F= '$1=="pid"{print $2; exit}')"
+        fi
+
+        if [ "${OWNER}" = "autoupdate" ] && [ -n "${LOCK_PID}" ] && printf '%s' "${LOCK_PID}" | grep -Eq '^[0-9]+$'; then
+          if kill -0 "${LOCK_PID}" 2>/dev/null; then
+            printf '%s\n' "${META_CONTENT}"
+            exit 10
+          fi
+          rm -rf "${LOCK_DIR}"
+          if mkdir "${LOCK_DIR}" 2>/dev/null; then
+            printf "owner=ansible\npid=%s\nstarted=%s\n" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "${META_FILE}"
+            exit 0
+          fi
+          META_CONTENT="$(cat "${META_FILE}" 2>/dev/null || true)"
+          printf '%s\n' "${META_CONTENT}"
+          exit 10
+        fi
+
+        printf '%s\n' "${META_CONTENT}"
+        exit 20
+      args:
+        executable: /bin/bash
+      register: lock_acquire_result
+      until: lock_acquire_result.rc != 10
+      retries: 24
+      delay: 5
+      changed_when: lock_acquire_result.rc == 0
+      failed_when: false
+
+    - name: "Mark deployment lock as acquired by Ansible"
+      ansible.builtin.set_fact:
+        deploykit_lock_acquired: true
+      when:
+        - lock_acquire_result.rc is defined
+        - lock_acquire_result.rc == 0
+
+    - name: "Fail if atomic deployment lock could not be acquired"
+      ansible.builtin.fail:
+        msg: >-
+          [DEPLOYMENT LOCK ERROR] Lock directory '{{ autoupdate_lock_dir }}' is already held!
+          Lock metadata: {{ lock_acquire_result.stdout | default('unavailable') }}
+          If a previous Ansible deployment crashed, verify cluster state and remove '{{ autoupdate_lock_dir }}' manually.
+      when:
+        - lock_acquire_result.rc is not defined or lock_acquire_result.rc != 0
 
     - name: "Preflight: Validate required deployment variables"
       ansible.builtin.assert:
@@ -30,6 +82,34 @@
           - app_dir is defined and app_dir | length > 0
           - app_services is defined and app_services | length > 0
         fail_msg: "Required variables app_name, app_dir, or app_services are missing."
+
+    - name: "Identify services requiring auto-update pre_update_command env files"
+      ansible.builtin.set_fact:
+        autoupdate_preupdate_services: >-
+          {{
+            app_services
+            | selectattr('auto_update', 'defined')
+            | selectattr('auto_update')
+            | selectattr('pre_update_command', 'defined')
+            | selectattr('pre_update_command')
+            | list
+          }}
+      no_log: true
+
+    - name: "Preflight: Validate env values for auto-update pre_update_command services contain no newlines"
+      ansible.builtin.assert:
+        that:
+          - >-
+            (item.env | default({}) | dict2items | map(attribute='value') | map('string')
+            | select('search', '[\r\n]') | list | length) == 0
+        fail_msg: >-
+          Service '{{ item.name }}' has an environment variable containing a newline (\n or \r),
+          which is not supported in Docker --env-file format.
+      loop: "{{ autoupdate_preupdate_services }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: autoupdate_enabled | bool
+      no_log: true
 
     - name: "Ensure Python dependencies for Docker Swarm (jsondiff, pyyaml) are installed"
       block:
@@ -85,16 +165,26 @@
         - registry_token | length > 0
       no_log: true
 
-    - name: "Identify backend service configuration"
+    - name: "Identify services with pre_update_command hooks"
       ansible.builtin.set_fact:
-        backend_service: "{{ (app_services | selectattr('name', 'equalto', 'backend') | list | first) | default(none) }}"
+        preupdate_services: >-
+          {{
+            app_services
+            | selectattr('pre_update_command', 'defined')
+            | selectattr('pre_update_command')
+            | list
+          }}
+      no_log: true
 
-    - name: "Pull latest backend image for pre-deployment migrations"
+    - name: "Pull latest images for services with pre_update_command"
       community.docker.docker_image:
-        name: "{{ backend_service.image }}"
+        name: "{{ item.image }}"
         source: pull
         force_source: true
-      when: backend_service is not none
+      loop: "{{ preupdate_services }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: preupdate_services | length > 0
 
     - name: "Render application docker-stack.yml"
       ansible.builtin.template:
@@ -103,12 +193,13 @@
         owner: "{{ deploy_user | default(ansible_user) }}"
         group: "{{ deploy_user | default(ansible_user) }}"
         mode: "0640"
+      no_log: true
 
     # ==============================================================================
-    # Step 3 & 4: Django Database Migrations (Decoupled Pre-Deployment Task)
+    # Step 3 & 4: Decoupled Pre-Update Hooks / Database Migrations
     # ==============================================================================
-    - name: "Execute database migrations block"
-      when: backend_service is not none
+    - name: "Execute pre-update hooks block"
+      when: preupdate_services | length > 0
       block:
         - name: "Check if database service is running in Docker Swarm"
           ansible.builtin.command: >-
@@ -137,65 +228,12 @@
                 {% if registry_auth_enabled | bool %}--with-registry-auth{% endif %}
                 {{ app_name }}
 
-        - name: "Define unique migration container name"
-          ansible.builtin.set_fact:
-            migration_container_name: "{{ app_name }}_migration_{{ ansible_date_time.epoch | default('run') }}"
-
-        - name: "Run Django database migrations in a temporary one-off container"
-          community.docker.docker_container:
-            name: "{{ migration_container_name }}"
-            image: "{{ backend_service.image }}"
-            state: started
-            detach: false
-            auto_remove: false
-            networks:
-              - name: "{{ app_name }}_internal"
-            env: "{{ backend_service.env | default({}) }}"
-            command:
-              - sh
-              - -c
-              - >-
-                until python -c "import os, socket; s = socket.create_connection((os.environ.get('DB_HOST') or 'db', int(os.environ.get('DB_PORT') or 5432)), timeout=2); s.close()" 2>/dev/null; do
-                  echo "Waiting for database to accept connections...";
-                  sleep 1;
-                done;
-                python manage.py migrate --noinput
-
-          register: migration_result
-          failed_when: false
-          no_log: true
-
-        - name: "Capture migration container logs on failure"
-          ansible.builtin.command: "docker logs {{ migration_container_name }}"
-          register: migration_logs
-          when:
-            - migration_result.container.State.ExitCode is defined
-            - migration_result.container.State.ExitCode != 0
-          failed_when: false
-          changed_when: false
-
-        - name: "Display migration failure output"
-          ansible.builtin.debug:
-            var: migration_logs.stdout_lines
-          when:
-            - migration_result.container.State.ExitCode is defined
-            - migration_result.container.State.ExitCode != 0
-
-        - name: "Cleanup temporary migration container"
-          community.docker.docker_container:
-            name: "{{ migration_container_name }}"
-            state: absent
-          failed_when: false
-
-        - name: "Assert database migration succeeded"
-          ansible.builtin.assert:
-            that:
-              - migration_result.container.State.ExitCode is defined
-              - migration_result.container.State.ExitCode == 0
-            fail_msg: >-
-              [MIGRATION FAILED] Database migration container exited with code {{ migration_result.container.State.ExitCode | default('unknown') }}.
-              Aborting deployment! The running backend Swarm service has NOT been updated.
-            success_msg: "[MIGRATION SUCCESS] Database migrations completed successfully."
+        - name: "Run pre_update_command for each configured service"
+          ansible.builtin.include_tasks: run_pre_update.yml
+          loop: "{{ preupdate_services }}"
+          loop_control:
+            loop_var: preupdate_service
+            label: "{{ preupdate_service.name }}"
 
     # ==============================================================================
     # Step 5: Deploy / Rolling-Update Application Stack to Docker Swarm
@@ -281,6 +319,114 @@
       register: image_prune_out
       changed_when: "'Total reclaimed space: 0B' not in image_prune_out.stdout"
 
+    # ==============================================================================
+    # Step 8: Provision / Teardown Pull-Based Auto-Updater (systemd Timer)
+    # ==============================================================================
+    - name: "Clear auto-update failed-digest state after successful manual deployment"
+      ansible.builtin.file:
+        path: "{{ autoupdate_state_file }}"
+        state: absent
+
+    - name: "Provision pull-based auto-updater when enabled"
+      when: autoupdate_enabled | bool
+      block:
+        - name: "Ensure service env directory exists"
+          ansible.builtin.file:
+            path: "{{ app_dir }}/env"
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
+
+        - name: "Render environment files for auto-update services with pre_update_command"
+          ansible.builtin.template:
+            src: service.env.j2
+            dest: "{{ app_dir }}/env/{{ item.name }}.env"
+            owner: root
+            group: root
+            mode: "0600"
+          loop: "{{ autoupdate_preupdate_services }}"
+          loop_control:
+            label: "{{ item.name }}"
+          no_log: true
+
+        - name: "Find existing service env files"
+          ansible.builtin.find:
+            paths: "{{ app_dir }}/env"
+            patterns: "*.env"
+            file_type: file
+          register: existing_env_files
+
+        - name: "Remove stale service env files"
+          ansible.builtin.file:
+            path: "{{ item.path }}"
+            state: absent
+          loop: "{{ existing_env_files.files | default([]) }}"
+          loop_control:
+            label: "{{ item.path }}"
+          when: >-
+            (item.path | basename) not in
+            (autoupdate_preupdate_services | map(attribute='name') | map('regex_replace', '^(.*)$', '\\1.env') | list)
+
+        - name: "Render auto-updater JSON configuration"
+          ansible.builtin.template:
+            src: autoupdate-config.json.j2
+            dest: "{{ app_dir }}/autoupdate-config.json"
+            owner: root
+            group: root
+            mode: "0640"
+
+        - name: "Install zero-dependency Python auto-updater script"
+          ansible.builtin.template:
+            src: deploykit-autoupdate.py.j2
+            dest: "/usr/local/bin/deploykit-{{ app_name }}-autoupdate.py"
+            owner: root
+            group: root
+            mode: "0750"
+
+        - name: "Install auto-updater systemd service unit"
+          ansible.builtin.template:
+            src: deploykit-autoupdate.service.j2
+            dest: "/etc/systemd/system/deploykit-{{ app_name }}-autoupdate.service"
+            owner: root
+            group: root
+            mode: "0644"
+          register: autoupdate_service_unit
+
+        - name: "Install auto-updater systemd timer unit"
+          ansible.builtin.template:
+            src: deploykit-autoupdate.timer.j2
+            dest: "/etc/systemd/system/deploykit-{{ app_name }}-autoupdate.timer"
+            owner: root
+            group: root
+            mode: "0644"
+          register: autoupdate_timer_unit
+
+        - name: "Reload systemd, enable and start auto-updater timer"
+          ansible.builtin.systemd:
+            name: "deploykit-{{ app_name }}-autoupdate.timer"
+            enabled: true
+            state: "{{ 'restarted' if (autoupdate_timer_unit.changed | default(false) or autoupdate_service_unit.changed | default(false)) else 'started' }}"
+            daemon_reload: true
+
+    - name: "Teardown pull-based auto-updater when disabled"
+      when: not (autoupdate_enabled | bool)
+      block:
+        - name: "Stop and disable auto-updater systemd timer"
+          ansible.builtin.systemd:
+            name: "deploykit-{{ app_name }}-autoupdate.timer"
+            state: stopped
+            enabled: false
+          failed_when: false
+
+        - name: "Remove rendered auto-updater env directory and config file"
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - "{{ app_dir }}/env"
+            - "{{ app_dir }}/autoupdate-config.json"
+
     - name: "Report deployment success and verified service replicas"
       ansible.builtin.debug:
         msg:
@@ -290,7 +436,8 @@
           - "{{ swarm_services_status.stdout_lines }}"
 
   always:
-    - name: "Release deployment lock"
+    - name: "Release atomic deployment lock"
       ansible.builtin.file:
-        path: "/var/run/deploykit-{{ app_name }}.lock"
+        path: "{{ autoupdate_lock_dir }}"
         state: absent
+      when: deploykit_lock_acquired | default(false) | bool
