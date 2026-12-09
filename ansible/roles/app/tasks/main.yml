@@ -83,6 +83,35 @@
           - app_services is defined and app_services | length > 0
         fail_msg: "Required variables app_name, app_dir, or app_services are missing."
 
+    - name: "Preflight: Check Cloudflare credentials for chatbot service"
+      ansible.builtin.set_fact:
+        chatbot_cloudflare_missing_vars: >-
+          {%- set missing = [] -%}
+          {%- for svc in app_services -%}
+            {%- if svc.name == 'chatbot' and ((svc.env | default({})).LLM_PROVIDER | default('cloudflare') | string | lower | trim) == 'cloudflare' -%}
+              {%- set acc = ((svc.env | default({})).CLOUDFLARE_ACCOUNT_ID | default('') | string | trim) -%}
+              {%- set tok = ((svc.env | default({})).CLOUDFLARE_API_TOKEN | default('') | string | trim) -%}
+              {%- if (acc | length) == 0 or acc == 'your-cloudflare-account-id' -%}
+                {%- set _ = missing.append('CLOUDFLARE_ACCOUNT_ID') -%}
+              {%- endif -%}
+              {%- if (tok | length) == 0 or tok == 'your-cloudflare-api-token' -%}
+                {%- set _ = missing.append('CLOUDFLARE_API_TOKEN') -%}
+              {%- endif -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ missing | join(', ') }}
+      no_log: true
+
+    - name: "Preflight: Fail fast if chatbot Cloudflare credentials are missing or placeholders"
+      ansible.builtin.assert:
+        that:
+          - (chatbot_cloudflare_missing_vars | trim | length) == 0
+        fail_msg: >-
+          [PREFLIGHT ERROR] Service 'chatbot' with LLM_PROVIDER=cloudflare is missing valid credentials:
+          {{ chatbot_cloudflare_missing_vars | trim }}.
+          Export them before running Ansible (export CLOUDFLARE_ACCOUNT_ID=... CLOUDFLARE_API_TOKEN=...)
+          or pass -e cloudflare_account_id=... -e cloudflare_api_token=...
+
     - name: "Identify services requiring auto-update pre_update_command env files"
       ansible.builtin.set_fact:
         autoupdate_preupdate_services: >-
@@ -186,6 +215,40 @@
         label: "{{ item.name }}"
       when: preupdate_services | length > 0
 
+    - name: "Check if router service is configured"
+      ansible.builtin.set_fact:
+        router_service_configured: "{{ (app_services | selectattr('name', 'equalto', 'router') | list | length) > 0 }}"
+
+    - name: "Render router Nginx configuration and compute content hash"
+      when: router_service_configured | bool
+      block:
+        - name: "Ensure router configuration directory exists"
+          ansible.builtin.file:
+            path: "{{ app_dir }}/router"
+            state: directory
+            owner: "{{ deploy_user | default(ansible_user) }}"
+            group: "{{ deploy_user | default(ansible_user) }}"
+            mode: "0755"
+
+        - name: "Render router nginx.conf"
+          ansible.builtin.template:
+            src: router-nginx.conf.j2
+            dest: "{{ app_dir }}/router/nginx.conf"
+            owner: "{{ deploy_user | default(ansible_user) }}"
+            group: "{{ deploy_user | default(ansible_user) }}"
+            mode: "0644"
+
+        - name: "Compute router nginx.conf SHA256 digest"
+          ansible.builtin.stat:
+            path: "{{ app_dir }}/router/nginx.conf"
+            get_checksum: true
+            checksum_algorithm: sha256
+          register: router_nginx_conf_stat
+
+        - name: "Set router config SHA fact"
+          ansible.builtin.set_fact:
+            router_config_sha: "{{ router_nginx_conf_stat.stat.checksum }}"
+
     - name: "Render application docker-stack.yml"
       ansible.builtin.template:
         src: docker-stack.yml.j2
@@ -238,6 +301,38 @@
     # ==============================================================================
     # Step 5: Deploy / Rolling-Update Application Stack to Docker Swarm
     # ==============================================================================
+    - name: "Determine whether router claims published port 8000 from backend"
+      ansible.builtin.set_fact:
+        router_claims_port_8000: >-
+          {%- set ns = namespace(router_8000=false, backend_8000=false) -%}
+          {%- for svc in app_services -%}
+            {%- for p in (svc.ports | default([])) -%}
+              {%- set pub = (p.published | string) if (p is mapping) else ((p | string).split(':')[0]) -%}
+              {%- if svc.name == 'router' and pub == '8000' -%}{%- set ns.router_8000 = true -%}{%- endif -%}
+              {%- if svc.name == 'backend' and pub == '8000' -%}{%- set ns.backend_8000 = true -%}{%- endif -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {{ 'true' if (ns.router_8000 and not ns.backend_8000) else 'false' }}
+
+    - name: "Check whether existing backend Swarm service still publishes port 8000"
+      ansible.builtin.command: >-
+        docker service inspect
+        --format "{% raw %}{{range .Endpoint.Ports}}{{.PublishedPort}} {{end}}{% endraw %}"
+        {{ app_name }}_backend
+      register: backend_published_ports
+      changed_when: false
+      failed_when: false
+      when: router_claims_port_8000 | bool
+
+    - name: "Release published port 8000 from backend before router cutover"
+      ansible.builtin.command: >-
+        docker service update --publish-rm 8000 {{ app_name }}_backend
+      when:
+        - router_claims_port_8000 | bool
+        - backend_published_ports.rc == 0
+        - "'8000' in (backend_published_ports.stdout | default('')).split()"
+      changed_when: true
+
     - name: "Deploy application stack to Docker Swarm"
       when: app_services | length > 0
       block:

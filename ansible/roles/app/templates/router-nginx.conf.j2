@@ -1,0 +1,129 @@
+worker_processes auto;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+
+    server_tokens off;
+    sendfile on;
+
+    # Docker Swarm embedded DNS for dynamic VIP resolution on rolling updates
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    proxy_http_version 1.1;
+
+    # Extract real client IP behind Docker Swarm ingress mesh and upstream proxy
+    set_real_ip_from 10.0.0.0/8;
+    set_real_ip_from 172.16.0.0/12;
+    set_real_ip_from 192.168.0.0/16;
+    set_real_ip_from 127.0.0.1/32;
+    real_ip_header X-Forwarded-For;
+    real_ip_recursive on;
+
+    # Preserve upstream HTTPS proto when set; fall back to local scheme
+    map $http_x_forwarded_proto $forwarded_proto {
+        default $http_x_forwarded_proto;
+        "" $scheme;
+    }
+
+    # Exempt CORS preflight OPTIONS requests from rate limiting
+    map $request_method $chat_limit_key {
+        OPTIONS "";
+        default $binary_remote_addr;
+    }
+
+    # Reflect only the allowed production origin on Nginx-generated 429 responses
+    map $http_origin $chat_429_cors_origin {
+        default "";
+        "{{ router_allowed_origin | default('https://persu.fpna.ir') }}" "{{ router_allowed_origin | default('https://persu.fpna.ir') }}";
+    }
+
+    map $http_origin $chat_429_cors_creds {
+        default "";
+        "{{ router_allowed_origin | default('https://persu.fpna.ir') }}" "true";
+    }
+
+    limit_req_zone $chat_limit_key zone=chat_limit:10m rate=20r/m;
+
+    access_log /var/log/nginx/access.log;
+    error_log /var/log/nginx/error.log warn;
+
+    server {
+        listen 8000;
+        server_name _;
+
+        # Shared proxy headers inherited by all locations below
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+
+        location = /api/chat {
+            limit_req zone=chat_limit burst=10 nodelay;
+            limit_req_status 429;
+            error_page 429 = @chat_rate_limited;
+
+            client_max_body_size 1m;
+            proxy_connect_timeout 5s;
+            proxy_send_timeout 45s;
+            proxy_read_timeout 45s;
+            proxy_buffering off;
+
+            set $chatbot_upstream http://{{ router_chatbot_upstream | default('chatbot:8000') }};
+            proxy_pass $chatbot_upstream;
+        }
+
+        location ^~ /api/chat/ {
+            limit_req zone=chat_limit burst=10 nodelay;
+            limit_req_status 429;
+            error_page 429 = @chat_rate_limited;
+
+            client_max_body_size 1m;
+            proxy_connect_timeout 5s;
+            proxy_send_timeout 45s;
+            proxy_read_timeout 45s;
+            proxy_buffering off;
+
+            set $chatbot_upstream http://{{ router_chatbot_upstream | default('chatbot:8000') }};
+            proxy_pass $chatbot_upstream;
+        }
+
+        location @chat_rate_limited {
+            default_type application/json;
+            add_header Access-Control-Allow-Origin $chat_429_cors_origin always;
+            add_header Access-Control-Allow-Credentials $chat_429_cors_creds always;
+            add_header Vary "Origin" always;
+            return 429 '{"error": {"code": "rate_limited", "message": "تعداد درخواست‌ها بیش از حد مجاز است. لطفاً کمی صبر کنید."}}';
+        }
+
+        location / {
+            client_max_body_size 10m;
+            proxy_connect_timeout 5s;
+            proxy_send_timeout 65s;
+            proxy_read_timeout 65s;
+
+            set $backend_upstream http://{{ router_backend_upstream | default('backend:8000') }};
+            proxy_pass $backend_upstream;
+        }
+    }
+
+    # Internal-only liveness endpoint for Docker HEALTHCHECK
+    server {
+        listen 127.0.0.1:8080;
+        server_name _;
+        access_log off;
+
+        location = /nginx-health {
+            default_type text/plain;
+            return 200 "ok\n";
+        }
+
+        location / {
+            return 404;
+        }
+    }
+}

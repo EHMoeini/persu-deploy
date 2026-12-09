@@ -46,6 +46,10 @@ services:
       retries: {{ service.healthcheck.retries | default(3) }}
       start_period: {{ service.healthcheck.start_period | default('30s') }}
 {% endif %}
+{% if service.name == 'router' and router_config_sha is defined and router_config_sha %}
+    labels:
+      com.deploykit.config_sha: {{ router_config_sha | to_json }}
+{% endif %}
     deploy:
       mode: replicated
       replicas: {{ service.replicas | default(1) | int }}
