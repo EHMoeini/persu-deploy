@@ -29,7 +29,9 @@
 
 - name: "Display pre-update failure output for '{{ preupdate_service.name }}'"
   ansible.builtin.debug:
-    var: preupdate_logs.stdout_lines
+    msg:
+      stdout: "{{ preupdate_logs.stdout_lines | default([]) }}"
+      stderr: "{{ preupdate_logs.stderr_lines | default([]) }}"
   when:
     - preupdate_result.container.State.ExitCode is defined
     - preupdate_result.container.State.ExitCode != 0

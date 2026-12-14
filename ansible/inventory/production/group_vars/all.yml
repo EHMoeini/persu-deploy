@@ -93,7 +93,8 @@ app_services:
           echo "Waiting for database to accept connections...";
           sleep 1;
         done;
-        python manage.py migrate --noinput
+        python manage.py migrate --noinput &&
+        python manage.py import_scraped_facilities --if-empty
     update_order: "start-first"
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)\" || exit 1"]
